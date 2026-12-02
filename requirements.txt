@@ -5,3 +5,4 @@ pydantic
 pandas
 xgboost
 scikit-learn
+google-genai
