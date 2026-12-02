@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.0")
+app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,7 +22,7 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.0 (含個別因子分析與AI衛教) 運作中！"}
+    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.2 (含個別因子分析與AI衛教) 運作中！"}
 
 xgb_3to5 = joblib.load("xgb_3to5.joblib")
 xgb_5to7 = joblib.load("xgb_5to7.joblib")
@@ -32,7 +32,7 @@ with open("meta_3to5.json", "r", encoding="utf-8") as f:
 with open("meta_5to7.json", "r", encoding="utf-8") as f:
     meta_5to7 = json.load(f)
 
-gemini_key = os.environ.get("GEMINI_API_KEY")
+gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
 gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
 
 def bool_to_float(val: Optional[bool]) -> float:
@@ -43,7 +43,6 @@ def bool_to_float(val: Optional[bool]) -> float:
     return np.nan
 
 def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
-    """呼叫 XGBoost 內建 TreeSHAP 取得每個特徵對該個案的精確貢獻值 (Log-odds)"""
     try:
         dmat = xgb.DMatrix(input_df)
         try:
@@ -54,6 +53,48 @@ def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
         return {col: float(contribs[i]) for i, col in enumerate(input_df.columns)}
     except Exception:
         return {col: 0.0 for col in input_df.columns}
+
+def call_gemini_safely(prompt: str) -> tuple[str, str]:
+    if not gemini_client:
+        return "", "尚未設定 GEMINI_API_KEY"
+
+    errors = []
+    initial_models = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
+
+    for model_name in initial_models:
+        try:
+            response = gemini_client.models.generate_content(model=model_name, contents=prompt)
+            text = (response.text or "").strip()
+            if text:
+                return text, ""
+        except Exception as e:
+            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:90]}")
+
+    discovered = []
+    try:
+        for m in gemini_client.models.list():
+            name = getattr(m, "name", "") or ""
+            low = name.lower()
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live"]):
+                if not actions or "generateContent" in actions:
+                    short_name = name.replace("models/", "")
+                    if short_name not in initial_models:
+                        discovered.append(short_name)
+    except Exception as e:
+        errors.append(f"list_models=>{type(e).__name__}:{str(e)[:90]}")
+
+    discovered.sort(key=lambda x: (0 if "flash" in x.lower() else 1, x))
+    for model_name in discovered[:3]:
+        try:
+            response = gemini_client.models.generate_content(model=model_name, contents=prompt)
+            text = (response.text or "").strip()
+            if text:
+                return text, ""
+        except Exception as e:
+            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:90]}")
+
+    return "", " | ".join(errors)
 
 class MCSPatientInput(BaseModel):
     age: float = Field(..., ge=0, le=120)
@@ -114,9 +155,6 @@ def build_mcs_clinical_reference(age: float, risk_level: str, data: MCSPatientIn
     }
 
 def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, model_label, baseline_pct, primary_risks, protective_list, clinical_ref):
-    if not gemini_client:
-        return "（尚未設定 GEMINI_API_KEY，僅顯示結構化分析與風險分數。）"
-
     risk_text = "、".join([f"{r['factor']}(影響{r['relative_impact_percent']}%)" for r in primary_risks]) or "無明顯陽性風險因子"
     prot_text = "、".join([p['factor'] for p in protective_list]) or "無顯著保護因子"
 
@@ -138,14 +176,10 @@ def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, m
 4. 【日常環境與暴露注意事項】：針對個案情況提供二手菸、寵物、潮濕/塵蟎等居家環境注意事項。
 5. 【後續就醫及追蹤提醒】：說明後續醫療專業評估與追蹤方向，並明確註明「本報告僅供健康篩檢與臨床參考，不應由 AI 直接取代醫師診斷或決定治療」。
 """
-    try:
-        response = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        return (response.text or "").strip() or f"未來 2 年新發氣喘預測風險為 {risk_percent}%（{risk_level}）。"
-    except Exception:
-        return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 詳細文字解說暫時忙碌中）"
+    text, err = call_gemini_safely(prompt)
+    if text:
+        return text
+    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，原因：{err[:350]}）"
 
 @app.post("/predict")
 def predict_mcs_risk(data: MCSPatientInput):
@@ -263,7 +297,6 @@ def predict_mcs_risk(data: MCSPatientInput):
     baseline_pct = round(meta["test_prevalence"] * 100, 1)
     risk_level = "高風險" if risk_percent >= 15.0 else ("中度風險" if risk_percent >= 7.0 else "正常")
 
-    # 將相關特徵依臨床概念分組加總 TreeSHAP (SHAP 具備嚴格可加性)
     def sum_shap(cols):
         return sum(shap_dict.get(c, 0.0) for c in cols)
 
