@@ -77,7 +77,7 @@ def call_gemini_safely(prompt: str) -> tuple[str, str]:
     errors = []
     if WORKING_MODEL:
         try:
-            text = _run_with_timeout(WORKING_MODEL, prompt, timeout_sec=18)
+            text = _run_with_timeout(WORKING_MODEL, prompt, timeout_sec=25)
             if text:
                 return text, ""
         except Exception as e:
@@ -90,7 +90,7 @@ def call_gemini_safely(prompt: str) -> tuple[str, str]:
             name = getattr(m, "name", "") or ""
             low = name.lower()
             actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live", "computer-use", "deep-research", "2.0", "2.5"]):
+            if ("gemini" in low or "gemma" in low) and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live", "computer-use", "deep-research", "2.0", "2.5"]):
                 if not actions or any("generatecontent" in str(a).lower() for a in actions):
                     discovered.append(name.replace("models/", ""))
     except Exception as e:
@@ -98,30 +98,31 @@ def call_gemini_safely(prompt: str) -> tuple[str, str]:
 
     def model_priority(name: str):
         low = name.lower()
-        m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
-        ver = float(m_ver.group(1)) if m_ver else 0.0
+        is_gemini = 0 if "gemini" in low else 1
         is_flash = 0 if "flash" in low else 1
+        is_preview = 1 if ("preview" in low or "exp" in low or "omni" in low) else 0
+        m_ver = re.search(r"(?:gemini|gemma)-(\d+(?:\.\d+)?)", low)
+        ver = float(m_ver.group(1)) if m_ver else 0.0
         is_lite = 1 if "lite" in low else 0
-        is_preview = 1 if ("preview" in low or "exp" in low) else 0
-        return (-ver, is_flash, is_lite, is_preview, low)
+        return (is_gemini, is_flash, is_preview, -ver, is_lite, low)
 
     discovered.sort(key=model_priority)
     if not discovered:
-        discovered = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash"]
+        discovered = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
 
-    for model_name in discovered[:4]:
+    for model_name in discovered[:8]:
         try:
-            text = _run_with_timeout(model_name, prompt, timeout_sec=12)
+            text = _run_with_timeout(model_name, prompt, timeout_sec=18)
             if text:
                 WORKING_MODEL = model_name
                 return text, ""
         except FuturesTimeoutError:
-            errors.append(f"{model_name}=>Timeout(12s)")
+            errors.append(f"{model_name}=>Timeout(18s)")
         except Exception as e:
             errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:80]}")
 
-    return "", f"候選={discovered[:4]} | 錯誤={errors[-1] if errors else '無回應'}"
-
+    return "", f"候選={discovered[:6]} | 錯誤={errors[-1] if errors else '無回應'}"
+    
 @app.get("/check_ai")
 def check_ai():
     if not gemini_client:
