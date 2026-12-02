@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.2")
+app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.3")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,7 +22,7 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.2 (含個別因子分析與AI衛教) 運作中！"}
+    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.3 運作中！"}
 
 xgb_3to5 = joblib.load("xgb_3to5.joblib")
 xgb_5to7 = joblib.load("xgb_5to7.joblib")
@@ -59,42 +59,56 @@ def call_gemini_safely(prompt: str) -> tuple[str, str]:
         return "", "尚未設定 GEMINI_API_KEY"
 
     errors = []
-    initial_models = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
-
-    for model_name in initial_models:
-        try:
-            response = gemini_client.models.generate_content(model=model_name, contents=prompt)
-            text = (response.text or "").strip()
-            if text:
-                return text, ""
-        except Exception as e:
-            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:90]}")
-
     discovered = []
     try:
         for m in gemini_client.models.list():
             name = getattr(m, "name", "") or ""
             low = name.lower()
             actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live"]):
-                if not actions or "generateContent" in actions:
-                    short_name = name.replace("models/", "")
-                    if short_name not in initial_models:
-                        discovered.append(short_name)
+            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live", "computer-use", "deep-research", "2.0"]):
+                if not actions or any("generatecontent" in str(a).lower() for a in actions):
+                    discovered.append(name.replace("models/", ""))
     except Exception as e:
-        errors.append(f"list_models=>{type(e).__name__}:{str(e)[:90]}")
+        errors.append(f"list_models=>{type(e).__name__}:{str(e)[:120]}")
 
-    discovered.sort(key=lambda x: (0 if "flash" in x.lower() else 1, x))
-    for model_name in discovered[:3]:
+    def model_priority(name: str):
+        low = name.lower()
+        ver = 0.0
+        for v_str, v_val in [("4.", 4.0), ("3.5", 3.5), ("3.1", 3.1), ("3.0", 3.0), ("3-", 3.0), ("2.5", 2.5)]:
+            if v_str in low:
+                ver = v_val
+                break
+        is_flash = 0 if "flash" in low else 1
+        is_preview = 1 if ("preview" in low or "exp" in low) else 0
+        return (-ver, is_flash, is_preview, low)
+
+    discovered.sort(key=model_priority)
+    if not discovered:
+        discovered = ["gemini-3-flash-preview", "gemini-3-flash", "gemini-2.5-flash"]
+
+    for model_name in discovered[:10]:
         try:
             response = gemini_client.models.generate_content(model=model_name, contents=prompt)
             text = (response.text or "").strip()
             if text:
                 return text, ""
         except Exception as e:
-            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:90]}")
+            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:80]}")
 
-    return "", " | ".join(errors)
+    return "", f"候選清單={discovered[:6]} | 錯誤={errors[-1] if errors else '無回應'}"
+
+@app.get("/check_ai")
+def check_ai():
+    if not gemini_client:
+        return {"ok": False, "error": "未設定 GEMINI_API_KEY"}
+    models = []
+    try:
+        for m in gemini_client.models.list():
+            models.append(getattr(m, "name", ""))
+    except Exception as e:
+        return {"ok": False, "list_error": str(e)}
+    text, err = call_gemini_safely("請用繁體中文回覆：連線測試成功")
+    return {"ok": bool(text), "reply": text, "error": err, "available_models": models[:25]}
 
 class MCSPatientInput(BaseModel):
     age: float = Field(..., ge=0, le=120)
@@ -179,7 +193,7 @@ def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, m
     text, err = call_gemini_safely(prompt)
     if text:
         return text
-    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，原因：{err[:350]}）"
+    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:300]}）"
 
 @app.post("/predict")
 def predict_mcs_risk(data: MCSPatientInput):
