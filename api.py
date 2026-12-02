@@ -3,13 +3,14 @@ import json
 import joblib
 import numpy as np
 import pandas as pd
+import xgboost as xgb
 from typing import Optional
 from google import genai
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (含 AI衛教)", version="2.0")
+app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,9 +22,8 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API (含 AI 衛教) 運作中！"}
+    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.0 (含個別因子分析與AI衛教) 運作中！"}
 
-# 載入 MCS 模型與特徵設定
 xgb_3to5 = joblib.load("xgb_3to5.joblib")
 xgb_5to7 = joblib.load("xgb_5to7.joblib")
 
@@ -42,36 +42,18 @@ def bool_to_float(val: Optional[bool]) -> float:
         return 0.0
     return np.nan
 
-def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, model_label, baseline_pct, active_factors):
-    if not gemini_client:
-        return "（尚未設定 GEMINI_API_KEY，僅顯示模型風險分數與分級。）"
-
-    factors_text = "、".join(active_factors) if active_factors else "目前未勾選額外陽性風險因子"
-
-    prompt = f"""
-你是一位親切、專業的台灣兒科氣喘衛教助理。請根據以下「未來 2 年新發氣喘追蹤模型 (MCS)」的評估結果，用淺顯易懂的繁體中文向家長說明（字數約 180~250 字，條列重點，語氣溫和勿過度恐嚇）：
-
-【兒童資料與評估結果】
-- 年齡：{age} 歲 / 性別：{sex_label} / BMI：{bmi}
-- 採用模型：{model_label}
-- 預測未來 2 年新發氣喘真實風險：{risk_percent}%（風險等級：{risk_level}）
-- 同年齡兒童一般基礎發生率：{baseline_pct}%
-- 已確認出現的風險因子：{factors_text}
-
-【請輸出內容】
-1. 解釋 {risk_percent}% 與同年齡一般基礎值（{baseline_pct}%）相比代表什麼意義（不可更改模型算出的數字）。
-2. 針對上述已確認的風險因子說明影響（若有未填寫項目屬正常篩檢情境，無須臆測未填項目）。
-3. 給予 2 點具體可行的日常照護或後續觀察建議。
-4. 結尾附上一句簡短提醒：本評估僅供健康篩檢參考，不能取代專業醫師診斷。
-"""
+def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
+    """呼叫 XGBoost 內建 TreeSHAP 取得每個特徵對該個案的精確貢獻值 (Log-odds)"""
     try:
-        response = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        return (response.text or "").strip() or f"未來 2 年新發氣喘預測風險為 {risk_percent}%（{risk_level}）。"
+        dmat = xgb.DMatrix(input_df)
+        try:
+            iter_range = (0, xgb_clf.best_iteration + 1)
+            contribs = xgb_clf.get_booster().predict(dmat, pred_contribs=True, iteration_range=iter_range)[0]
+        except Exception:
+            contribs = xgb_clf.get_booster().predict(dmat, pred_contribs=True)[0]
+        return {col: float(contribs[i]) for i, col in enumerate(input_df.columns)}
     except Exception:
-        return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），建議持續觀察兒童呼吸道變化並視需要諮詢小兒科醫師。（AI 詳細文字解說暫時忙碌中）"
+        return {col: 0.0 for col in input_df.columns}
 
 class MCSPatientInput(BaseModel):
     age: float = Field(..., ge=0, le=120)
@@ -93,6 +75,77 @@ class MCSPatientInput(BaseModel):
     limits_speech: Optional[bool] = None
     birth_weight_kg: Optional[float] = None
     preterm: Optional[bool] = None
+
+def build_mcs_clinical_reference(age: float, risk_level: str, data: MCSPatientInput) -> dict:
+    has_wheeze = (data.wheezing is True) or (data.night_disturb is True) or (data.limits_speech is True)
+    recommend_eval = (risk_level in ["高風險", "中度風險"]) or has_wheeze
+
+    if risk_level == "高風險":
+        urgency = "建議儘早安排小兒過敏氣喘科門診進行專業評估"
+    elif risk_level == "中度風險" or has_wheeze:
+        urgency = "建議安排小兒科門診進一步評估與追蹤"
+    else:
+        urgency = "目前未來 2 年新發氣喘風險屬一般範圍，持續日常觀察即可"
+
+    symptoms_to_watch = [
+        "過去或近期出現反覆高音調呼吸喘鳴聲（wheezing）",
+        "夜間因咳嗽或喘鳴影響睡眠、清晨乾咳",
+        "呼吸喘鳴嚴重到影響說話或活動耐受度下降"
+    ]
+
+    assessments = ["完整病史詢問（喘鳴發作頻率、過敏共病與家族氣喘史）"]
+    if age < 5:
+        assessments.append("未滿 5 歲幼童若臨床需要，可評估脈衝震盪肺功能（IOS）測量氣道阻力")
+    else:
+        assessments.append("5 歲以上可評估安排標準肺功能檢查（Spirometry: FEV1、FEV1/FVC）")
+    if data.allergic_rhinitis is True or data.atopic_dermatitis is True or data.family_severe_allergy is True:
+        assessments.append("可與醫師討論是否檢測血清 IgE、過敏原或血液嗜酸性白血球（Eosinophil）")
+
+    follow_up = "建議記錄每次呼吸道症狀發作頻率與夜間睡眠受影響次數，並注意環境菸害與潮濕黴菌/塵蟎控制；"
+    follow_up += "建議 2 至 4 週內攜帶症狀紀錄回診。" if recommend_eval else "若後續新出現喘鳴或反覆夜咳，請儘速就醫。"
+
+    return {
+        "recommend_medical_evaluation": recommend_eval,
+        "evaluation_urgency": urgency,
+        "symptoms_to_watch": symptoms_to_watch,
+        "recommended_assessments": assessments,
+        "follow_up_direction": follow_up,
+        "disclaimer": "以上風險分析與建議僅供臨床參考與健康篩檢輔助，不應由 AI 直接替醫師下診斷或決定治療。"
+    }
+
+def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, model_label, baseline_pct, primary_risks, protective_list, clinical_ref):
+    if not gemini_client:
+        return "（尚未設定 GEMINI_API_KEY，僅顯示結構化分析與風險分數。）"
+
+    risk_text = "、".join([f"{r['factor']}(影響{r['relative_impact_percent']}%)" for r in primary_risks]) or "無明顯陽性風險因子"
+    prot_text = "、".join([p['factor'] for p in protective_list]) or "無顯著保護因子"
+
+    prompt = f"""
+你是一位專業、溫和的台灣兒科氣喘衛教助理。請根據以下「未來 2 年新發氣喘追蹤模型 (MCS)」的評估與個別因子分析，用淺顯易懂的繁體中文撰寫家長衛教報告（約 300~380 字，務必嚴格按照以下五個標題分段輸出）：
+
+【個案評估數據】
+- 年齡：{age} 歲 / 性別：{sex_label} / BMI：{bmi}
+- 採用模型：{model_label}
+- 未來 2 年新發氣喘真實風險：{risk_percent}%（風險等級：{risk_level}；同年齡一般基礎發生率：{baseline_pct}%）
+- 主要風險因子與相對影響：{risk_text}
+- 保護傾向因子：{prot_text}
+- 醫療評估建議：{clinical_ref['evaluation_urgency']}
+
+【請依序輸出以下 5 段】
+1. 【風險結果白話說明】：解釋 {risk_percent}% 與同年齡一般基礎值 {baseline_pct}% 相比的意義，不可更改數字。
+2. 【個案風險因子整理】：點出這位兒童值得家長與醫師留意的風險因子與保護因子（未填寫之選填項目勿自行臆測）。
+3. 【家長需要注意的症狀】：提醒家長觀察喘鳴、夜咳影響睡眠或說話受限等警訊。
+4. 【日常環境與暴露注意事項】：針對個案情況提供二手菸、寵物、潮濕/塵蟎等居家環境注意事項。
+5. 【後續就醫及追蹤提醒】：說明後續醫療專業評估與追蹤方向，並明確註明「本報告僅供健康篩檢與臨床參考，不應由 AI 直接取代醫師診斷或決定治療」。
+"""
+    try:
+        response = gemini_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        return (response.text or "").strip() or f"未來 2 年新發氣喘預測風險為 {risk_percent}%（{risk_level}）。"
+    except Exception:
+        return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 詳細文字解說暫時忙碌中）"
 
 @app.post("/predict")
 def predict_mcs_risk(data: MCSPatientInput):
@@ -204,35 +257,88 @@ def predict_mcs_risk(data: MCSPatientInput):
     input_df = pd.DataFrame([row])[features].astype(float)
 
     prob = float(chosen_model.predict_proba(input_df)[0][1])
+    shap_dict = get_xgb_contribs(chosen_model, input_df)
+
     risk_percent = round(prob * 100, 1)
     baseline_pct = round(meta["test_prevalence"] * 100, 1)
+    risk_level = "高風險" if risk_percent >= 15.0 else ("中度風險" if risk_percent >= 7.0 else "正常")
 
-    if risk_percent >= 15.0:
-        risk_level = "高風險"
-    elif risk_percent >= 7.0:
-        risk_level = "中度風險"
+    # 將相關特徵依臨床概念分組加總 TreeSHAP (SHAP 具備嚴格可加性)
+    def sum_shap(cols):
+        return sum(shap_dict.get(c, 0.0) for c in cols)
+
+    concept_groups = [
+        ("兒童年齡", [f"{p}age_years"], True, None),
+        (f"生理性別 ({sex_label})", ["sex_male"], not np.isnan(sex_male), None),
+        (f"身高體重 / BMI ({bmi})", [f"{p}height_cm", f"{p}weight_kg", f"{p}bmi"], True, None),
+        ("家族氣喘病史", ["parent_asthma_any", "mother_asthma", "father_asthma"], data.family_asthma is not None, data.family_asthma),
+        ("家族嚴重過敏病史", ["parent_atopy_any", "parent_hayfever_any", "parent_eczema_any", "mother_hayfever", "mother_eczema", "father_hayfever", "father_eczema"], data.family_severe_allergy is not None, data.family_severe_allergy),
+        ("二手菸/三手菸暴露", [f"{p}any_parent_smoker", f"{p}smoke_same_room", f"{p}household_cigs_day"], data.smoke_exposure is not None, data.smoke_exposure),
+        ("寵物接觸", [f"{p}pet_any", f"{p}pet_furry_any", f"{p}pet_dog", f"{p}pet_cat", "s1_pet_furry_1styr"], data.pet_exposure is not None, data.pet_exposure),
+        ("居家潮濕/塵蟎暴露", [f"{p}any_damp", f"{p}damp_level"], data.dust_mite_exposure is not None, data.dust_mite_exposure),
+        ("近12個月呼吸喘鳴聲", [f"{p}wheeze_12m", "s3_wheeze_attacks_lvl"], data.wheezing is not None, data.wheezing),
+        ("過去曾有呼吸喘鳴聲", [f"{p}wheeze_ever"], (data.wheeze_ever is not None or data.wheezing is True), (True if data.wheezing is True else data.wheeze_ever)),
+        ("夜間喘鳴/咳嗽影響睡眠", [f"{p}wheeze_sleep_disturb"], data.night_disturb is not None, data.night_disturb),
+        ("喘鳴嚴重影響說話", [f"{p}wheeze_limits_speech"], data.limits_speech is not None, data.limits_speech),
+        ("早產病史", ["preterm"], data.preterm is not None, data.preterm),
+        ("出生體重", ["birth_weight_kg"], data.birth_weight_kg is not None, (data.birth_weight_kg < 2.5 if data.birth_weight_kg is not None else None)),
+    ]
+
+    if p == "s3_":
+        concept_groups.append(("過敏性鼻炎", ["s3_hayfever", "s3_eczema_or_hayfever"], data.allergic_rhinitis is not None, data.allergic_rhinitis))
+        concept_groups.append(("異位性皮膚炎/濕疹", ["s3_eczema"], data.atopic_dermatitis is not None, data.atopic_dermatitis))
     else:
-        risk_level = "正常"
+        has_allergy_info = (data.allergic_rhinitis is not None) or (data.atopic_dermatitis is not None)
+        any_allergy = (data.allergic_rhinitis is True) or (data.atopic_dermatitis is True)
+        concept_groups.append(("個人過敏史 (過敏性鼻炎/濕疹)", ["s2_eczema_or_hayfever"], has_allergy_info, any_allergy if has_allergy_info else None))
 
-    active_factors = []
-    if data.smoke_exposure is True: active_factors.append("二手菸/三手菸暴露")
-    if data.allergic_rhinitis is True: active_factors.append("過敏性鼻炎")
-    if data.atopic_dermatitis is True: active_factors.append("異位性皮膚炎/濕疹")
-    if data.family_asthma is True: active_factors.append("直系親屬有氣喘史")
-    if data.family_severe_allergy is True: active_factors.append("直系親屬有過敏病史")
-    if data.pet_exposure is True: active_factors.append("家中有寵物接觸")
-    if data.dust_mite_exposure is True: active_factors.append("居家潮濕/塵蟎暴露")
-    if data.wheezing is True: active_factors.append("近12個月有呼吸喘鳴聲")
-    if data.wheeze_ever is True and data.wheezing is not True: active_factors.append("過去曾有呼吸喘鳴聲")
-    if data.night_disturb is True: active_factors.append("夜間喘鳴/咳嗽影響睡眠")
-    if data.limits_speech is True: active_factors.append("喘鳴嚴重影響說話")
-    if data.preterm is True: active_factors.append("早產病史")
-    if data.birth_weight_kg is not None and data.birth_weight_kg < 2.5:
-        active_factors.append(f"低出生體重 ({data.birth_weight_kg} kg)")
+    computed = [(name, sum_shap(cols), provided, flag) for name, cols, provided, flag in concept_groups]
+    total_abs = sum(abs(c) for _, c, prov, _ in computed if prov) or 1.0
 
+    primary_risks, protective_list, factor_table = [], [], []
+    for name, contrib, provided, flag in computed:
+        if not provided:
+            factor_table.append({
+                "factor": name,
+                "analysis_result": "未填寫（以模型缺失值處理）",
+                "impact_direction": "未提供",
+                "relative_impact_percent": 0.0
+            })
+            continue
+
+        rel_pct = round(abs(contrib) / total_abs * 100, 1)
+        if contrib > 0.02 or (flag is True and contrib >= 0):
+            status = "有相關風險訊號"
+            direction = "風險因子"
+            primary_risks.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+        elif contrib < -0.02:
+            status = "無相關風險訊號（保護傾向）"
+            direction = "保護因子"
+            protective_list.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+        else:
+            status = "影響屬中性"
+            direction = "中性因子"
+
+        factor_table.append({
+            "factor": name,
+            "analysis_result": status,
+            "impact_direction": "增加風險" if direction == "風險因子" else ("降低風險" if direction == "保護因子" else "中性"),
+            "relative_impact_percent": rel_pct
+        })
+
+    primary_risks.sort(key=lambda x: x["shap_log_odds"], reverse=True)
+    protective_list.sort(key=lambda x: x["shap_log_odds"])
+
+    top_names = [x["factor"] for x in primary_risks[:4]]
+    if top_names:
+        case_summary = f"本個案（{data.age}歲，{sex_label}）經 {model_label} 計算後，最顯著的風險貢獻來源為「{'、'.join(top_names)}」，建議醫師優先關注上述特徵與臨床症狀變化。"
+    else:
+        case_summary = f"本個案（{data.age}歲，{sex_label}）已填寫之項目未見明顯正向風險訊號，多項因子偏向保護或中性。"
+
+    clinical_ref = build_mcs_clinical_reference(data.age, risk_level, data)
     ai_explanation = generate_mcs_ai_explanation(
         data.age, sex_label, bmi, risk_percent, risk_level,
-        model_label, baseline_pct, active_factors
+        model_label, baseline_pct, primary_risks, protective_list, clinical_ref
     )
 
     return {
@@ -241,5 +347,12 @@ def predict_mcs_risk(data: MCSPatientInput):
         "model_used": model_label,
         "bmi": bmi,
         "baseline_prevalence_percent": baseline_pct,
+        "risk_factor_analysis": {
+            "primary_risk_factors": primary_risks,
+            "protective_factors": protective_list,
+            "factor_table": factor_table,
+            "case_summary": case_summary
+        },
+        "clinical_reference": clinical_ref,
         "ai_explanation": ai_explanation
     }
