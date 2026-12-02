@@ -1,16 +1,18 @@
 import os
+import re
 import json
 import joblib
 import numpy as np
 import pandas as pd
 import xgboost as xgb
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Optional
 from google import genai
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.3")
+app = FastAPI(title="兒童氣喘 MCS 2年新發風險預測 API (XAI + AI衛教)", version="3.4")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,7 +24,7 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.3 運作中！"}
+    return {"status": "OK", "message": "兒童氣喘 MCS 預測 API v3.4 運作中！"}
 
 xgb_3to5 = joblib.load("xgb_3to5.joblib")
 xgb_5to7 = joblib.load("xgb_5to7.joblib")
@@ -34,6 +36,7 @@ with open("meta_5to7.json", "r", encoding="utf-8") as f:
 
 gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
 gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
+WORKING_MODEL = None
 
 def bool_to_float(val: Optional[bool]) -> float:
     if val is True:
@@ -54,61 +57,77 @@ def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
     except Exception:
         return {col: 0.0 for col in input_df.columns}
 
+def _invoke_gemini(model_name: str, prompt: str) -> str:
+    response = gemini_client.models.generate_content(model=model_name, contents=prompt)
+    return (response.text or "").strip()
+
+def _run_with_timeout(model_name: str, prompt: str, timeout_sec: int = 15) -> str:
+    ex = ThreadPoolExecutor(max_workers=1)
+    future = ex.submit(_invoke_gemini, model_name, prompt)
+    try:
+        return future.result(timeout=timeout_sec)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
 def call_gemini_safely(prompt: str) -> tuple[str, str]:
+    global WORKING_MODEL
     if not gemini_client:
         return "", "尚未設定 GEMINI_API_KEY"
 
     errors = []
+    if WORKING_MODEL:
+        try:
+            text = _run_with_timeout(WORKING_MODEL, prompt, timeout_sec=18)
+            if text:
+                return text, ""
+        except Exception as e:
+            errors.append(f"{WORKING_MODEL}=>{type(e).__name__}:{str(e)[:80]}")
+            WORKING_MODEL = None
+
     discovered = []
     try:
         for m in gemini_client.models.list():
             name = getattr(m, "name", "") or ""
             low = name.lower()
             actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live", "computer-use", "deep-research", "2.0"]):
+            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live", "computer-use", "deep-research", "2.0", "2.5"]):
                 if not actions or any("generatecontent" in str(a).lower() for a in actions):
                     discovered.append(name.replace("models/", ""))
     except Exception as e:
-        errors.append(f"list_models=>{type(e).__name__}:{str(e)[:120]}")
+        errors.append(f"list_models=>{type(e).__name__}:{str(e)[:80]}")
 
     def model_priority(name: str):
         low = name.lower()
-        ver = 0.0
-        for v_str, v_val in [("4.", 4.0), ("3.5", 3.5), ("3.1", 3.1), ("3.0", 3.0), ("3-", 3.0), ("2.5", 2.5)]:
-            if v_str in low:
-                ver = v_val
-                break
+        m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+        ver = float(m_ver.group(1)) if m_ver else 0.0
         is_flash = 0 if "flash" in low else 1
+        is_lite = 1 if "lite" in low else 0
         is_preview = 1 if ("preview" in low or "exp" in low) else 0
-        return (-ver, is_flash, is_preview, low)
+        return (-ver, is_flash, is_lite, is_preview, low)
 
     discovered.sort(key=model_priority)
     if not discovered:
-        discovered = ["gemini-3-flash-preview", "gemini-3-flash", "gemini-2.5-flash"]
+        discovered = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash"]
 
-    for model_name in discovered[:10]:
+    for model_name in discovered[:4]:
         try:
-            response = gemini_client.models.generate_content(model=model_name, contents=prompt)
-            text = (response.text or "").strip()
+            text = _run_with_timeout(model_name, prompt, timeout_sec=12)
             if text:
+                WORKING_MODEL = model_name
                 return text, ""
+        except FuturesTimeoutError:
+            errors.append(f"{model_name}=>Timeout(12s)")
         except Exception as e:
             errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:80]}")
 
-    return "", f"候選清單={discovered[:6]} | 錯誤={errors[-1] if errors else '無回應'}"
+    return "", f"候選={discovered[:4]} | 錯誤={errors[-1] if errors else '無回應'}"
 
 @app.get("/check_ai")
 def check_ai():
     if not gemini_client:
         return {"ok": False, "error": "未設定 GEMINI_API_KEY"}
-    models = []
-    try:
-        for m in gemini_client.models.list():
-            models.append(getattr(m, "name", ""))
-    except Exception as e:
-        return {"ok": False, "list_error": str(e)}
     text, err = call_gemini_safely("請用繁體中文回覆：連線測試成功")
-    return {"ok": bool(text), "reply": text, "error": err, "available_models": models[:25]}
+    return {"ok": bool(text), "working_model": WORKING_MODEL, "reply": text, "error": err}
 
 class MCSPatientInput(BaseModel):
     age: float = Field(..., ge=0, le=120)
@@ -173,7 +192,7 @@ def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, m
     prot_text = "、".join([p['factor'] for p in protective_list]) or "無顯著保護因子"
 
     prompt = f"""
-你是一位專業、溫和的台灣兒科氣喘衛教助理。請根據以下「未來 2 年新發氣喘追蹤模型 (MCS)」的評估與個別因子分析，用淺顯易懂的繁體中文撰寫家長衛教報告（約 300~380 字，務必嚴格按照以下五個標題分段輸出）：
+你是一位專業、溫和的台灣兒科氣喘衛教助理。請根據以下「未來 2 年新發氣喘追蹤模型 (MCS)」的評估與個別因子分析，用淺顯易懂的繁體中文撰寫家長衛教報告（約 280~350 字，務必嚴格按照以下五個標題分段輸出）：
 
 【個案評估數據】
 - 年齡：{age} 歲 / 性別：{sex_label} / BMI：{bmi}
@@ -193,7 +212,7 @@ def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, m
     text, err = call_gemini_safely(prompt)
     if text:
         return text
-    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:300]}）"
+    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:280]}）"
 
 @app.post("/predict")
 def predict_mcs_risk(data: MCSPatientInput):
