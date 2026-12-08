@@ -6,3 +6,5 @@ pandas
 xgboost
 scikit-learn
 google-genai
+openpyxl
+python-multipart
