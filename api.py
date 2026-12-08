@@ -70,28 +70,44 @@ def _run_with_timeout(model_name: str, prompt: str, timeout_sec: int = 15) -> st
         ex.shutdown(wait=False, cancel_futures=True)
 
 def call_gemini_safely(prompt: str) -> tuple[str, str]:
+    import time
     global WORKING_MODEL
     if not gemini_client:
         return "", "尚未設定 GEMINI_API_KEY"
 
     errors = []
-    # 直接用已驗證有免費額度的高速模型，不再每次掃描清單拖慢速度
-    candidates = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-26b-a4b-it"]
-    if WORKING_MODEL and WORKING_MODEL in candidates:
-        candidates = [WORKING_MODEL] + [m for m in candidates if m != WORKING_MODEL]
+    base_candidates = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemma-4-31b-it",
+    ]
+    if WORKING_MODEL and WORKING_MODEL in base_candidates:
+        ordered = [WORKING_MODEL] + [m for m in base_candidates if m != WORKING_MODEL]
+    else:
+        ordered = base_candidates
 
-    for model_name in candidates:
+    # 失敗時後端自動等 1.5 秒幫你重試一次，並把超時放寬到 20 秒
+    retry_plan = [
+        (ordered[0], 20, 0.0),
+        (ordered[0], 20, 1.5),
+    ] + [(m, 18, 0.5) for m in ordered[1:]]
+
+    for model_name, timeout_sec, wait_sec in retry_plan:
+        if wait_sec > 0:
+            time.sleep(wait_sec)
         try:
-            text = _run_with_timeout(model_name, prompt, timeout_sec=12)
+            text = _run_with_timeout(model_name, prompt, timeout_sec=timeout_sec)
             if text:
                 WORKING_MODEL = model_name
                 return text, ""
             errors.append(f"{model_name}=>Empty")
         except FuturesTimeoutError:
-            errors.append(f"{model_name}=>Timeout(12s)")
+            errors.append(f"{model_name}=>Timeout({timeout_sec}s)")
         except Exception as e:
-            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:70]}")
+            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:60]}")
 
+    print("Gemini 所有備援皆失敗:", " | ".join(errors))
     return "", " | ".join(errors)
     
 @app.get("/check_ai")
