@@ -1,6 +1,5 @@
 import io
 import os
-import re
 import json
 import time
 import joblib
@@ -13,9 +12,9 @@ from google import genai
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-app = FastAPI(title="兒童氣喘 MCS 風險預測 API (單筆 + Excel批次匯入)", version="4.0")
+app = FastAPI(title="兒童氣喘 MCS 風險預測 API (全選填 + Excel批次)", version="4.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,7 +28,7 @@ app.add_middleware(
 def home():
     return {
         "status": "OK",
-        "message": "兒童氣喘 MCS 預測 API v4.0 (支援單筆 /predict 與 Excel批次 /predict_batch) 運作中！"
+        "message": "兒童氣喘 MCS 預測 API v4.1 (全欄位皆可選填，支援 /predict 與 /predict_batch) 運作中！"
     }
 
 xgb_3to5 = joblib.load("xgb_3to5.joblib")
@@ -111,7 +110,6 @@ def call_gemini_safely(prompt: str) -> tuple[str, str]:
         except Exception as e:
             errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:60]}")
 
-    print("Gemini 所有備援皆失敗:", " | ".join(errors))
     return "", " | ".join(errors)
 
 @app.get("/check_ai")
@@ -122,10 +120,11 @@ def check_ai():
     return {"ok": bool(text), "working_model": WORKING_MODEL, "reply": text, "error": err}
 
 class MCSPatientInput(BaseModel):
-    age: float = Field(..., ge=0, le=120)
-    sex: str
-    height_cm: float = Field(..., gt=0)
-    weight_kg: float = Field(..., gt=0)
+    # 【全欄位皆可選填！全部允許 null / 不傳】
+    age: Optional[float] = None
+    sex: Optional[str] = None
+    height_cm: Optional[float] = None
+    weight_kg: Optional[float] = None
 
     smoke_exposure: Optional[bool] = None
     allergic_rhinitis: Optional[bool] = None
@@ -142,7 +141,7 @@ class MCSPatientInput(BaseModel):
     birth_weight_kg: Optional[float] = None
     preterm: Optional[bool] = None
 
-def build_mcs_clinical_reference(age: float, risk_level: str, data: MCSPatientInput) -> dict:
+def build_mcs_clinical_reference(age: Optional[float], risk_level: str, data: MCSPatientInput) -> dict:
     has_wheeze = (data.wheezing is True) or (data.night_disturb is True) or (data.limits_speech is True)
     recommend_eval = (risk_level in ["高風險", "中度風險"]) or has_wheeze
 
@@ -160,10 +159,13 @@ def build_mcs_clinical_reference(age: float, risk_level: str, data: MCSPatientIn
     ]
 
     assessments = ["完整病史詢問（喘鳴發作頻率、過敏共病與家族氣喘史）"]
-    if age < 5:
+    if age is not None and age < 5:
         assessments.append("未滿 5 歲幼童若臨床需要，可評估脈衝震盪肺功能（IOS）測量氣道阻力")
-    else:
+    elif age is not None:
         assessments.append("5 歲以上可評估安排標準肺功能檢查（Spirometry: FEV1、FEV1/FVC）")
+    else:
+        assessments.append("可依兒童實際年齡由醫師評估肺功能（5歲以上 Spirometry；5歲以下可評估 IOS）")
+
     if data.allergic_rhinitis is True or data.atopic_dermatitis is True or data.family_severe_allergy is True:
         assessments.append("可與醫師討論是否檢測血清 IgE、過敏原或血液嗜酸性白血球（Eosinophil）")
 
@@ -180,24 +182,46 @@ def build_mcs_clinical_reference(age: float, risk_level: str, data: MCSPatientIn
     }
 
 def predict_single_mcs_core(data: MCSPatientInput) -> dict:
-    """核心單筆 MCS 預測與 TreeSHAP 分析 (供單筆與批次共用，極速執行)"""
-    if data.age < 5.0:
+    valid_age = (data.age is not None and 0 <= data.age <= 120)
+    if valid_age and data.age < 5.0:
         chosen_model = xgb_3to5
         meta = meta_3to5
         p = "s2_"
         model_label = "MCS 3→5歲新發氣喘模型"
-    else:
+    elif valid_age:
         chosen_model = xgb_5to7
         meta = meta_5to7
         p = "s3_"
         model_label = "MCS 5→7歲新發氣喘模型"
+    else:
+        chosen_model = xgb_5to7
+        meta = meta_5to7
+        p = "s3_"
+        model_label = "MCS 5→7歲新發氣喘模型（未填年齡預設）"
 
     features = meta["features"]
     medians = meta["medians"]
     row = {feat: np.nan for feat in features}
 
-    bmi = round(data.weight_kg / ((data.height_cm / 100.0) ** 2), 1)
-    sex_str = str(data.sex).strip().lower()
+    # 年齡 (允許未填)
+    age_val = float(data.age) if valid_age else np.nan
+    age_disp = f"{data.age} 歲" if valid_age else "未提供"
+    row[f"{p}age_years"] = age_val
+
+    # 身高、體重與 BMI (允許任一或全部未填)
+    has_h = (data.height_cm is not None and data.height_cm > 0)
+    has_w = (data.weight_kg is not None and data.weight_kg > 0)
+    row[f"{p}height_cm"] = float(data.height_cm) if has_h else np.nan
+    row[f"{p}weight_kg"] = float(data.weight_kg) if has_w else np.nan
+    if has_h and has_w:
+        bmi = round(data.weight_kg / ((data.height_cm / 100.0) ** 2), 1)
+        row[f"{p}bmi"] = float(bmi)
+    else:
+        bmi = None
+        row[f"{p}bmi"] = np.nan
+
+    # 性別 (允許未填)
+    sex_str = ("" if data.sex is None else str(data.sex)).strip().lower()
     if sex_str in ["male", "m", "男", "1", "1.0"]:
         sex_male = 1.0
         sex_label = "男"
@@ -206,15 +230,10 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         sex_label = "女"
     else:
         sex_male = np.nan
-        sex_label = "未指定"
-
-    row[f"{p}age_years"] = float(data.age)
-    row[f"{p}height_cm"] = float(data.height_cm)
-    row[f"{p}weight_kg"] = float(data.weight_kg)
-    row[f"{p}bmi"] = float(bmi)
+        sex_label = "未提供"
     row["sex_male"] = sex_male
 
-    if data.birth_weight_kg is not None:
+    if data.birth_weight_kg is not None and data.birth_weight_kg > 0:
         row["birth_weight_kg"] = float(data.birth_weight_kg)
     row["preterm"] = bool_to_float(data.preterm)
 
@@ -298,10 +317,11 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
     def sum_shap(cols):
         return sum(shap_dict.get(c, 0.0) for c in cols)
 
+    bmi_label = f"身高體重 / BMI ({bmi})" if bmi is not None else "身高體重 / BMI"
     concept_groups = [
-        ("兒童年齡", [f"{p}age_years"], True, None),
-        (f"生理性別 ({sex_label})", ["sex_male"], not np.isnan(sex_male), None),
-        (f"身高體重 / BMI ({bmi})", [f"{p}height_cm", f"{p}weight_kg", f"{p}bmi"], True, None),
+        ("兒童年齡", [f"{p}age_years"], valid_age, None),
+        (f"生理性別 ({sex_label})" if sex_label != "未提供" else "生理性別", ["sex_male"], not np.isnan(sex_male), None),
+        (bmi_label, [f"{p}height_cm", f"{p}weight_kg", f"{p}bmi"], (has_h or has_w), None),
         ("家族氣喘病史", ["parent_asthma_any", "mother_asthma", "father_asthma"], data.family_asthma is not None, data.family_asthma),
         ("家族嚴重過敏病史", ["parent_atopy_any", "parent_hayfever_any", "parent_eczema_any", "mother_hayfever", "mother_eczema", "father_hayfever", "father_eczema"], data.family_severe_allergy is not None, data.family_severe_allergy),
         ("二手菸/三手菸暴露", [f"{p}any_parent_smoker", f"{p}smoke_same_room", f"{p}household_cigs_day"], data.smoke_exposure is not None, data.smoke_exposure),
@@ -312,7 +332,7 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         ("夜間喘鳴/咳嗽影響睡眠", [f"{p}wheeze_sleep_disturb"], data.night_disturb is not None, data.night_disturb),
         ("喘鳴嚴重影響說話", [f"{p}wheeze_limits_speech"], data.limits_speech is not None, data.limits_speech),
         ("早產病史", ["preterm"], data.preterm is not None, data.preterm),
-        ("出生體重", ["birth_weight_kg"], data.birth_weight_kg is not None, (data.birth_weight_kg < 2.5 if data.birth_weight_kg is not None else None)),
+        ("出生體重", ["birth_weight_kg"], (data.birth_weight_kg is not None and data.birth_weight_kg > 0), (data.birth_weight_kg < 2.5 if (data.birth_weight_kg is not None and data.birth_weight_kg > 0) else None)),
     ]
 
     if p == "s3_":
@@ -362,17 +382,18 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
 
     top_names = [x["factor"] for x in primary_risks[:4]]
     if top_names:
-        case_summary = f"本個案（{data.age}歲，{sex_label}）經 {model_label} 計算後，最顯著的風險貢獻來源為「{'、'.join(top_names)}」，建議醫師優先關注上述特徵與臨床症狀變化。"
+        case_summary = f"本個案（年齡：{age_disp}，性別：{sex_label}）經 {model_label} 計算後，最顯著的風險貢獻來源為「{'、'.join(top_names)}」，建議醫師優先關注上述特徵與臨床症狀變化。"
     else:
-        case_summary = f"本個案（{data.age}歲，{sex_label}）已填寫之項目未見明顯正向風險訊號，多項因子偏向保護或中性。"
+        case_summary = f"本個案（年齡：{age_disp}，性別：{sex_label}）已填寫之項目未見明顯正向風險訊號，多項因子偏向保護或中性。"
 
-    clinical_ref = build_mcs_clinical_reference(data.age, risk_level, data)
+    clinical_ref = build_mcs_clinical_reference(data.age if valid_age else None, risk_level, data)
 
     return {
         "risk_percent": risk_percent,
         "risk_level": risk_level,
         "model_used": model_label,
         "bmi": bmi,
+        "age_disp": age_disp,
         "sex_label": sex_label,
         "baseline_prevalence_percent": baseline_pct,
         "risk_factor_analysis": {
@@ -384,15 +405,16 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         "clinical_reference": clinical_ref
     }
 
-def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, model_label, baseline_pct, primary_risks, protective_list, clinical_ref):
+def generate_mcs_ai_explanation(age_disp, sex_label, bmi, risk_percent, risk_level, model_label, baseline_pct, primary_risks, protective_list, clinical_ref):
     risk_text = "、".join([f"{r['factor']}(影響{r['relative_impact_percent']}%)" for r in primary_risks]) or "無明顯陽性風險因子"
     prot_text = "、".join([p['factor'] for p in protective_list]) or "無顯著保護因子"
+    bmi_disp = str(bmi) if bmi is not None else "未提供"
 
     prompt = f"""
 你是一位專業、溫和的台灣兒科氣喘衛教助理。請根據以下「未來 2 年新發氣喘追蹤模型 (MCS)」的評估與個別因子分析，用淺顯易懂的繁體中文撰寫家長衛教報告（約 280~350 字，務必嚴格按照以下五個標題分段輸出）：
 
 【個案評估數據】
-- 年齡：{age} 歲 / 性別：{sex_label} / BMI：{bmi}
+- 年齡：{age_disp} / 性別：{sex_label} / BMI：{bmi_disp}
 - 採用模型：{model_label}
 - 未來 2 年新發氣喘真實風險：{risk_percent}%（風險等級：{risk_level}；同年齡一般基礎發生率：{baseline_pct}%）
 - 主要風險因子與相對影響：{risk_text}
@@ -409,16 +431,13 @@ def generate_mcs_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, m
     text, err = call_gemini_safely(prompt)
     if text:
         return text
-    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:280]}）"
+    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:240]}）"
 
-# ==============================================================================
-# 單筆預測接口 (/predict)
-# ==============================================================================
 @app.post("/predict")
 def predict_mcs_risk(data: MCSPatientInput):
     core = predict_single_mcs_core(data)
     ai_explanation = generate_mcs_ai_explanation(
-        data.age, core["sex_label"], core["bmi"], core["risk_percent"], core["risk_level"],
+        core["age_disp"], core["sex_label"], core["bmi"], core["risk_percent"], core["risk_level"],
         core["model_used"], core["baseline_prevalence_percent"],
         core["risk_factor_analysis"]["primary_risk_factors"],
         core["risk_factor_analysis"]["protective_factors"],
@@ -436,7 +455,7 @@ def predict_mcs_risk(data: MCSPatientInput):
     }
 
 # ==============================================================================
-# 醫生端 Excel 批次處理區 (/batch_template, /predict_batch, /predict_batch_excel)
+# 醫生端 Excel 批次處理區 (全欄位皆允許留空！)
 # ==============================================================================
 COLUMN_ALIASES = {
     "patient_id": ["chart number", "chart_number", "病歷號", "id", "patient_id", "編號"],
@@ -512,43 +531,23 @@ def _read_uploaded_table(file: UploadFile) -> pd.DataFrame:
 def _run_batch_dataframe(df: pd.DataFrame):
     col_map = {key: _find_col(df.columns, aliases) for key, aliases in COLUMN_ALIASES.items()}
     results = []
-    high_cnt = mid_cnt = norm_cnt = err_cnt = 0
+    high_cnt = mid_cnt = norm_cnt = 0
 
     for idx, row_data in df.iterrows():
-        row_num = idx + 2  # Excel 實際列號 (第1列為標題)
+        row_num = idx + 2
         pid = row_data[col_map["patient_id"]] if col_map["patient_id"] else None
         pname = row_data[col_map["patient_name"]] if col_map["patient_name"] else None
         pid_str = "" if pd.isna(pid) else str(pid).strip()
         pname_str = "" if pd.isna(pname) else str(pname).strip()
 
-        age = _parse_float(row_data[col_map["age"]]) if col_map["age"] else None
-        height_cm = _parse_float(row_data[col_map["height_cm"]]) if col_map["height_cm"] else None
-        weight_kg = _parse_float(row_data[col_map["weight_kg"]]) if col_map["weight_kg"] else None
         sex_raw = row_data[col_map["sex"]] if col_map["sex"] else None
-        sex_str = "" if (sex_raw is None or pd.isna(sex_raw)) else str(sex_raw).strip()
-
-        if age is None or height_cm is None or weight_kg is None or height_cm <= 0 or weight_kg <= 0 or not sex_str:
-            err_cnt += 1
-            results.append({
-                "row_number": row_num,
-                "patient_id": pid_str,
-                "patient_name": pname_str,
-                "status": "資料不完整（跳過）",
-                "error": "缺少必填欄位（年齡、性別、身高、體重需大於0）",
-                "risk_percent": None,
-                "risk_level": "無法評估",
-                "model_used": "",
-                "bmi": None,
-                "primary_risk_factors": [],
-                "evaluation_urgency": ""
-            })
-            continue
+        sex_str = None if (sex_raw is None or pd.isna(sex_raw) or str(sex_raw).strip() == "") else str(sex_raw).strip()
 
         patient_obj = MCSPatientInput(
-            age=age,
+            age=_parse_float(row_data[col_map["age"]]) if col_map["age"] else None,
             sex=sex_str,
-            height_cm=height_cm,
-            weight_kg=weight_kg,
+            height_cm=_parse_float(row_data[col_map["height_cm"]]) if col_map["height_cm"] else None,
+            weight_kg=_parse_float(row_data[col_map["weight_kg"]]) if col_map["weight_kg"] else None,
             smoke_exposure=_parse_bool(row_data[col_map["smoke_exposure"]]) if col_map["smoke_exposure"] else None,
             allergic_rhinitis=_parse_bool(row_data[col_map["allergic_rhinitis"]]) if col_map["allergic_rhinitis"] else None,
             atopic_dermatitis=_parse_bool(row_data[col_map["atopic_dermatitis"]]) if col_map["atopic_dermatitis"] else None,
@@ -591,8 +590,8 @@ def _run_batch_dataframe(df: pd.DataFrame):
 
     summary = {
         "total_rows": len(df),
-        "success_count": len(df) - err_cnt,
-        "skipped_count": err_cnt,
+        "success_count": len(df),
+        "skipped_count": 0,
         "high_risk_count": high_cnt,
         "medium_risk_count": mid_cnt,
         "normal_count": norm_cnt,
@@ -601,20 +600,20 @@ def _run_batch_dataframe(df: pd.DataFrame):
 
 @app.get("/batch_template")
 def download_batch_template():
-    """提供醫生下載標準 Excel 批次範本檔"""
+    """提供醫生下載標準 Excel 批次範本檔 (全欄位皆可留空)"""
     template_df = pd.DataFrame([
         {
             "病歷號": "A001", "姓名": "王小明", "年齡": 5, "性別": "男", "身高(cm)": 110, "體重(kg)": 19,
-            "二手菸": "是", "過敏性鼻炎": "是", "異位性皮膚炎": "否", "直系親屬有氣喘": "是",
+            "二手菸": "", "過敏性鼻炎": "是", "異位性皮膚炎": "否", "直系親屬有氣喘": "是",
             "直系親屬有嚴重過敏病史": "否", "寵物接觸": "否", "塵蟎暴露": "是",
             "呼吸喘鳴聲": "是", "曾經有呼吸喘鳴聲": "是", "夜間咳嗽": "是", "喘鳴影響說話": "否",
             "出生體重(kg)": 3.1, "是否早產": "否"
         },
         {
-            "病歷號": "A002", "姓名": "陳小美", "年齡": 4, "性別": "女", "身高(cm)": 102, "體重(kg)": 16,
-            "二手菸": "否", "過敏性鼻炎": "否", "異位性皮膚炎": "", "直系親屬有氣喘": "否",
+            "病歷號": "A002", "姓名": "陳小美", "年齡": "", "性別": "", "身高(cm)": "", "體重(kg)": "",
+            "二手菸": "", "過敏性鼻炎": "否", "異位性皮膚炎": "", "直系親屬有氣喘": "",
             "直系親屬有嚴重過敏病史": "", "寵物接觸": "", "塵蟎暴露": "",
-            "呼吸喘鳴聲": "否", "曾經有呼吸喘鳴聲": "", "夜間咳嗽": "", "喘鳴影響說話": "",
+            "呼吸喘鳴聲": "是", "曾經有呼吸喘鳴聲": "", "夜間咳嗽": "", "喘鳴影響說話": "",
             "出生體重(kg)": "", "是否早產": ""
         }
     ])
@@ -629,14 +628,11 @@ def download_batch_template():
 
 @app.post("/predict_batch")
 def predict_batch_json(file: UploadFile = File(...)):
-    """上傳 Excel/CSV 並回傳 JSON 批次結果 (供網頁顯示表格)"""
     df = _read_uploaded_table(file)
     summary, results = _run_batch_dataframe(df)
 
-    # 僅呼叫 1 次 Gemini 產出整批去識別化臨床摘要 (避免多次呼叫觸發限流)
-    valid_results = [r for r in results if r["status"] == "成功"]
     factor_freq = {}
-    for r in valid_results:
+    for r in results:
         if r["risk_level"] in ["高風險", "中度風險"]:
             for fac in r["primary_risk_factors"]:
                 factor_freq[fac] = factor_freq.get(fac, 0) + 1
@@ -645,7 +641,7 @@ def predict_batch_json(file: UploadFile = File(...)):
 
     batch_prompt = f"""
 你是一位專業的台灣小兒氣喘臨床研究與衛教助理。醫師剛完成一批兒童 MCS 氣喘風險篩檢（無任何個資），請用 120~180 字提供簡明專業的批次篩檢摘要給醫師參考：
-- 有效評估人數：{summary['success_count']} 人（跳過資料不全 {summary['skipped_count']} 人）
+- 有效評估人數：{summary['success_count']} 人
 - 高風險：{summary['high_risk_count']} 人 / 中度風險：{summary['medium_risk_count']} 人 / 正常：{summary['normal_count']} 人
 - 中高風險族群最常見之主要風險因子：{top_fac_text}
 請簡述這批篩檢的分層追蹤建議，並提醒本系統結果僅供臨床參考。
@@ -667,7 +663,6 @@ def predict_batch_json(file: UploadFile = File(...)):
 
 @app.post("/predict_batch_excel")
 def predict_batch_excel(file: UploadFile = File(...)):
-    """上傳 Excel/CSV 並直接下載附帶預測結果的新 Excel 檔案"""
     df = _read_uploaded_table(file)
     _, results = _run_batch_dataframe(df)
 
@@ -677,7 +672,7 @@ def predict_batch_excel(file: UploadFile = File(...)):
     out_df["使用模型"] = [r["model_used"] for r in results]
     out_df["BMI"] = [r["bmi"] for r in results]
     out_df["主要風險因子(Top3)"] = ["、".join(r["primary_risk_factors"]) for r in results]
-    out_df["醫療評估建議"] = [r["evaluation_urgency"] if r["status"] == "成功" else r["error"] for r in results]
+    out_df["醫療評估建議"] = [r["evaluation_urgency"] for r in results]
 
     buf = io.BytesIO()
     out_df.to_excel(buf, index=False, engine="openpyxl")
