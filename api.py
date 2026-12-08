@@ -1,5 +1,6 @@
 import io
 import os
+import math
 import json
 import time
 import joblib
@@ -14,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="兒童氣喘 MCS 風險預測 API (全選填 + Excel批次)", version="4.1")
+app = FastAPI(title="兒童氣喘 MCS 風險預測 API (純數據輸入 + Excel批次)", version="4.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -28,7 +29,7 @@ app.add_middleware(
 def home():
     return {
         "status": "OK",
-        "message": "兒童氣喘 MCS 預測 API v4.1 (全欄位皆可選填，支援 /predict 與 /predict_batch) 運作中！"
+        "message": "兒童氣喘 MCS 純數據預測 API v4.2 (支援單筆 /predict 與 Excel批次 /predict_batch) 運作中！"
     }
 
 xgb_3to5 = joblib.load("xgb_3to5.joblib")
@@ -43,12 +44,12 @@ gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
 gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
 WORKING_MODEL = None
 
-def bool_to_float(val: Optional[bool]) -> float:
-    if val is True:
-        return 1.0
-    if val is False:
-        return 0.0
-    return np.nan
+def prob_to_logit(p: float) -> float:
+    p = max(min(p, 0.9999), 0.0001)
+    return math.log(p / (1.0 - p))
+
+def logit_to_prob(logit: float) -> float:
+    return 1.0 / (1.0 + math.exp(-logit))
 
 def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
     try:
@@ -119,58 +120,92 @@ def check_ai():
     text, err = call_gemini_safely("請用繁體中文回覆：連線測試成功")
     return {"ok": bool(text), "working_model": WORKING_MODEL, "reply": text, "error": err}
 
+# ==============================================================================
+# 純數據輸入模型 (無問卷選填A、無二手菸，全欄位皆可選填留空！)
+# ==============================================================================
 class MCSPatientInput(BaseModel):
-    # 【全欄位皆可選填！全部允許 null / 不傳】
+    # 基本數值資料
     age: Optional[float] = None
     sex: Optional[str] = None
     height_cm: Optional[float] = None
     weight_kg: Optional[float] = None
 
-    smoke_exposure: Optional[bool] = None
-    allergic_rhinitis: Optional[bool] = None
-    atopic_dermatitis: Optional[bool] = None
-    family_asthma: Optional[bool] = None
-    family_severe_allergy: Optional[bool] = None
-    pet_exposure: Optional[bool] = None
-    dust_mite_exposure: Optional[bool] = None
+    # 傳統肺功能 Spirometry
+    fev1_pct: Optional[float] = None
+    fvc_pct: Optional[float] = None
+    fev_fvc_pct: Optional[float] = None
+    mmef_pct: Optional[float] = None
 
-    wheezing: Optional[bool] = None
-    wheeze_ever: Optional[bool] = None
-    night_disturb: Optional[bool] = None
-    limits_speech: Optional[bool] = None
-    birth_weight_kg: Optional[float] = None
-    preterm: Optional[bool] = None
+    # 脈衝震盪肺功能 IOS
+    r5_pct: Optional[float] = None
+    r20_pct: Optional[float] = None
+    r5_r20: Optional[float] = None
+    x5: Optional[float] = None
+    frequency: Optional[float] = None
+    ax5: Optional[float] = None
 
-def build_mcs_clinical_reference(age: Optional[float], risk_level: str, data: MCSPatientInput) -> dict:
-    has_wheeze = (data.wheezing is True) or (data.night_disturb is True) or (data.limits_speech is True)
-    recommend_eval = (risk_level in ["高風險", "中度風險"]) or has_wheeze
+    # 過敏與發炎抽血指標
+    ige: Optional[float] = None
+    ecp: Optional[float] = None
+    eosinophil: Optional[float] = None
+
+    # 上呼吸道影像指標
+    an_ratio: Optional[float] = None
+
+# 醫院檢查數值之臨床判讀規則 (名稱, 取得數值, 異常條件函式, 異常說明, 正常說明, 異常delta, 正常delta)
+CLINICAL_LAB_RULES = [
+    ("FEV1(%)", "fev1_pct", lambda v: v < 80.0, "偏低 (<80%，提示氣道阻塞風險)", "正常範圍 (≥80%)", 0.70, -0.15),
+    ("FEV/FVC(%)", "fev_fvc_pct", lambda v: v < 80.0, "偏低 (<80%，提示阻塞性通氣障礙)", "正常範圍 (≥80%)", 0.80, -0.15),
+    ("MMEF(%)", "mmef_pct", lambda v: v < 65.0, "偏低 (<65%，提示周邊小氣道流量下降)", "正常範圍 (≥65%)", 0.50, -0.10),
+    ("FVC(%)", "fvc_pct", lambda v: v < 80.0, "偏低 (<80%，肺活量下降)", "正常範圍 (≥80%)", 0.30, -0.05),
+    ("R5-R20 (IOS小氣道阻力)", "r5_r20", lambda v: v >= 0.30, "偏高 (≥0.30，提示小氣道阻力上升)", "正常範圍 (<0.30)", 0.70, -0.15),
+    ("R5(%) (總氣道阻力)", "r5_pct", lambda v: v >= 120.0, "偏高 (≥120%，總氣道阻力上升)", "正常範圍 (<120%)", 0.55, -0.10),
+    ("R20(%) (中央氣道阻力)", "r20_pct", lambda v: v >= 120.0, "偏高 (≥120%，中央氣道阻力偏高)", "正常範圍 (<120%)", 0.25, 0.0),
+    ("X5 (氣道電抗)", "x5", lambda v: v <= -0.35, "偏負 (≤-0.35，周邊氣道彈性阻力異常)", "正常範圍 (>-0.35)", 0.45, -0.05),
+    ("AX5 (電抗面積)", "ax5", lambda v: v >= 3.0, "偏高 (≥3.0，周邊阻塞面積上升)", "正常範圍 (<3.0)", 0.45, -0.05),
+    ("Frequency (共振頻率)", "frequency", lambda v: v >= 20.0, "偏高 (≥20 Hz，氣道阻塞訊號)", "正常範圍 (<20 Hz)", 0.30, 0.0),
+    ("IgE (免疫球蛋白E)", "ige", lambda v: v >= 100.0, "偏高 (≥100，提示明顯過敏體質)", "正常範圍 (<100)", 0.55, -0.10),
+    ("Eosinophil (嗜酸性白血球)", "eosinophil", lambda v: v >= 300.0, "偏高 (≥300，提示嗜酸性氣道發炎)", "正常範圍 (<300)", 0.60, -0.10),
+    ("ECP (嗜酸性陽離子蛋白)", "ecp", lambda v: v >= 24.0, "偏高 (≥24，氣道發炎活化訊號)", "正常範圍 (<24)", 0.40, -0.05),
+    ("A/N ratio (腺樣體比值)", "an_ratio", lambda v: v >= 0.70, "偏高 (≥0.70，腺樣體肥大上呼吸道共病)", "正常範圍 (<0.70)", 0.20, 0.0),
+]
+
+def build_mcs_clinical_reference(age: Optional[float], risk_level: str, data: MCSPatientInput, abnormal_labs: list) -> dict:
+    has_abnormal_lung = any(k in abnormal_labs for k in ["FEV1(%)", "FEV/FVC(%)", "MMEF(%)", "R5-R20 (IOS小氣道阻力)", "R5(%) (總氣道阻力)"])
+    recommend_eval = (risk_level in ["高風險", "中度風險"]) or has_abnormal_lung
 
     if risk_level == "高風險":
-        urgency = "建議儘早安排小兒過敏氣喘科門診進行專業評估"
-    elif risk_level == "中度風險" or has_wheeze:
-        urgency = "建議安排小兒科門診進一步評估與追蹤"
+        urgency = "建議儘早安排小兒過敏氣喘科門診進行專業評估與肺功能追蹤"
+    elif risk_level == "中度風險" or has_abnormal_lung:
+        urgency = "建議安排小兒科門診進一步複檢與追蹤"
     else:
-        urgency = "目前未來 2 年新發氣喘風險屬一般範圍，持續日常觀察即可"
+        urgency = "目前檢查數據與風險評估屬一般範圍，持續定期追蹤觀察即可"
 
     symptoms_to_watch = [
-        "過去或近期出現反覆高音調呼吸喘鳴聲（wheezing）",
-        "夜間因咳嗽或喘鳴影響睡眠、清晨乾咳",
-        "呼吸喘鳴嚴重到影響說話或活動耐受度下降"
+        "夜間或清晨反覆乾咳、甚至咳醒",
+        "呼吸時出現高音調喘鳴聲（wheezing）或胸悶呼吸急促",
+        "運動後或氣溫劇烈變化時出現喘息、咳嗽不適"
     ]
 
-    assessments = ["完整病史詢問（喘鳴發作頻率、過敏共病與家族氣喘史）"]
-    if age is not None and age < 5:
-        assessments.append("未滿 5 歲幼童若臨床需要，可評估脈衝震盪肺功能（IOS）測量氣道阻力")
-    elif age is not None:
-        assessments.append("5 歲以上可評估安排標準肺功能檢查（Spirometry: FEV1、FEV1/FVC）")
+    assessments = []
+    if data.fev1_pct is None and data.fev_fvc_pct is None:
+        if age is not None and age < 5:
+            assessments.append("未滿 5 歲幼童若臨床需要，可評估脈衝震盪肺功能（IOS）")
+        else:
+            assessments.append("可評估補測標準肺功能檢查（Spirometry: FEV1、FEV/FVC、MMEF）或支氣管擴張試驗")
     else:
-        assessments.append("可依兒童實際年齡由醫師評估肺功能（5歲以上 Spirometry；5歲以下可評估 IOS）")
+        assessments.append("可搭配支氣管擴張劑前後反應（BDR）進一步評估氣道可逆性")
 
-    if data.allergic_rhinitis is True or data.atopic_dermatitis is True or data.family_severe_allergy is True:
-        assessments.append("可與醫師討論是否檢測血清 IgE、過敏原或血液嗜酸性白血球（Eosinophil）")
+    if data.r5_r20 is None and data.r5_pct is None:
+        assessments.append("若需評估小氣道早期阻力變化，可考量脈衝震盪肺功能（IOS: R5-R20、X5、AX5）")
 
-    follow_up = "建議記錄每次呼吸道症狀發作頻率與夜間睡眠受影響次數，並注意環境菸害與潮濕黴菌/塵蟎控制；"
-    follow_up += "建議 2 至 4 週內攜帶症狀紀錄回診。" if recommend_eval else "若後續新出現喘鳴或反覆夜咳，請儘速就醫。"
+    if data.ige is None and data.eosinophil is None:
+        assessments.append("視臨床需要可檢測血清總 IgE、特異性過敏原或血液嗜酸性白血球（Eosinophil）")
+    else:
+        assessments.append("持續比對 IgE / 嗜酸性白血球發炎指標與臨床症狀變化")
+
+    follow_up = "建議醫師結合臨床症狀病史與本次客觀檢查數值判讀；"
+    follow_up += "建議於 2 至 4 週內安排回診追蹤肺功能或發炎指標變化。" if recommend_eval else "維持常規門診追蹤即可，若日後出現反覆喘鳴或夜咳請提前評估。"
 
     return {
         "recommend_medical_evaluation": recommend_eval,
@@ -178,7 +213,7 @@ def build_mcs_clinical_reference(age: Optional[float], risk_level: str, data: MC
         "symptoms_to_watch": symptoms_to_watch,
         "recommended_assessments": assessments,
         "follow_up_direction": follow_up,
-        "disclaimer": "以上風險分析與建議僅供臨床參考與健康篩檢輔助，不應由 AI 直接替醫師下診斷或決定治療。"
+        "disclaimer": "以上風險分析與數值判讀僅供臨床參考與輔助篩檢，不應由 AI 直接替醫師下診斷或決定治療。"
     }
 
 def predict_single_mcs_core(data: MCSPatientInput) -> dict:
@@ -187,28 +222,26 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         chosen_model = xgb_3to5
         meta = meta_3to5
         p = "s2_"
-        model_label = "MCS 3→5歲新發氣喘模型"
+        model_label = "MCS 3→5歲基礎模型 + 臨床數值校準"
     elif valid_age:
         chosen_model = xgb_5to7
         meta = meta_5to7
         p = "s3_"
-        model_label = "MCS 5→7歲新發氣喘模型"
+        model_label = "MCS 5→7歲基礎模型 + 臨床數值校準"
     else:
         chosen_model = xgb_5to7
         meta = meta_5to7
         p = "s3_"
-        model_label = "MCS 5→7歲新發氣喘模型（未填年齡預設）"
+        model_label = "MCS 5→7歲基礎模型 + 臨床數值校準（未填年齡預設）"
 
     features = meta["features"]
     medians = meta["medians"]
     row = {feat: np.nan for feat in features}
 
-    # 年齡 (允許未填)
     age_val = float(data.age) if valid_age else np.nan
     age_disp = f"{data.age} 歲" if valid_age else "未提供"
     row[f"{p}age_years"] = age_val
 
-    # 身高、體重與 BMI (允許任一或全部未填)
     has_h = (data.height_cm is not None and data.height_cm > 0)
     has_w = (data.weight_kg is not None and data.weight_kg > 0)
     row[f"{p}height_cm"] = float(data.height_cm) if has_h else np.nan
@@ -220,7 +253,6 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         bmi = None
         row[f"{p}bmi"] = np.nan
 
-    # 性別 (允許未填)
     sex_str = ("" if data.sex is None else str(data.sex)).strip().lower()
     if sex_str in ["male", "m", "男", "1", "1.0"]:
         sex_male = 1.0
@@ -233,70 +265,7 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         sex_label = "未提供"
     row["sex_male"] = sex_male
 
-    if data.birth_weight_kg is not None and data.birth_weight_kg > 0:
-        row["birth_weight_kg"] = float(data.birth_weight_kg)
-    row["preterm"] = bool_to_float(data.preterm)
-
-    if data.allergic_rhinitis is True or data.atopic_dermatitis is True:
-        row[f"{p}eczema_or_hayfever"] = 1.0
-    elif data.allergic_rhinitis is False and data.atopic_dermatitis is False:
-        row[f"{p}eczema_or_hayfever"] = 0.0
-
-    if p == "s3_":
-        row["s3_hayfever"] = bool_to_float(data.allergic_rhinitis)
-        row["s3_eczema"] = bool_to_float(data.atopic_dermatitis)
-
-    row[f"{p}wheeze_12m"] = bool_to_float(data.wheezing)
-    if data.wheezing is True:
-        row[f"{p}wheeze_ever"] = 1.0
-    else:
-        row[f"{p}wheeze_ever"] = bool_to_float(data.wheeze_ever)
-
-    if p == "s3_" and data.wheezing is False:
-        row["s3_wheeze_attacks_lvl"] = 0.0
-
-    row[f"{p}wheeze_sleep_disturb"] = bool_to_float(data.night_disturb)
-    row[f"{p}wheeze_limits_speech"] = bool_to_float(data.limits_speech)
-
-    if data.family_asthma is True:
-        row["parent_asthma_any"] = 1.0
-    elif data.family_asthma is False:
-        row["parent_asthma_any"] = 0.0
-        row["mother_asthma"] = 0.0
-        row["father_asthma"] = 0.0
-
-    if data.family_severe_allergy is True:
-        row["parent_atopy_any"] = 1.0
-    elif data.family_severe_allergy is False:
-        for col in [
-            "parent_atopy_any", "parent_hayfever_any", "parent_eczema_any",
-            "mother_hayfever", "mother_eczema", "father_hayfever", "father_eczema"
-        ]:
-            row[col] = 0.0
-
-    if data.smoke_exposure is True:
-        row[f"{p}any_parent_smoker"] = 1.0
-        row[f"{p}smoke_same_room"] = 1.0
-    elif data.smoke_exposure is False:
-        row[f"{p}any_parent_smoker"] = 0.0
-        row[f"{p}smoke_same_room"] = 0.0
-        row[f"{p}household_cigs_day"] = 0.0
-
-    if data.pet_exposure is True:
-        row[f"{p}pet_any"] = 1.0
-        row[f"{p}pet_furry_any"] = 1.0
-    elif data.pet_exposure is False:
-        for col in [f"{p}pet_any", f"{p}pet_furry_any", f"{p}pet_dog", f"{p}pet_cat"]:
-            row[col] = 0.0
-        if "s1_pet_furry_1styr" in row:
-            row["s1_pet_furry_1styr"] = 0.0
-
-    if data.dust_mite_exposure is True:
-        row[f"{p}any_damp"] = 1.0
-    elif data.dust_mite_exposure is False:
-        row[f"{p}any_damp"] = 0.0
-        row[f"{p}damp_level"] = 0.0
-
+    # 未詢問的居住背景使用訓練集中位數，其餘問卷/症狀維持 NaN 交由 XGBoost 原生處理
     housing_bg_cols = [
         f"{p}num_rooms", f"{p}homeowner", f"{p}central_heating",
         f"{p}gas_fire", f"{p}solid_fuel_fire"
@@ -307,68 +276,79 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
 
     input_df = pd.DataFrame([row])[features].astype(float)
 
-    prob = float(chosen_model.predict_proba(input_df)[0][1])
+    # 1. MCS XGBoost 基礎發生率與 TreeSHAP
+    base_prob = float(chosen_model.predict_proba(input_df)[0][1])
     shap_dict = get_xgb_contribs(chosen_model, input_df)
-
-    risk_percent = round(prob * 100, 1)
-    baseline_pct = round(meta["test_prevalence"] * 100, 1)
-    risk_level = "高風險" if risk_percent >= 15.0 else ("中度風險" if risk_percent >= 7.0 else "正常")
+    logit = prob_to_logit(base_prob)
 
     def sum_shap(cols):
         return sum(shap_dict.get(c, 0.0) for c in cols)
 
     bmi_label = f"身高體重 / BMI ({bmi})" if bmi is not None else "身高體重 / BMI"
-    concept_groups = [
-        ("兒童年齡", [f"{p}age_years"], valid_age, None),
-        (f"生理性別 ({sex_label})" if sex_label != "未提供" else "生理性別", ["sex_male"], not np.isnan(sex_male), None),
-        (bmi_label, [f"{p}height_cm", f"{p}weight_kg", f"{p}bmi"], (has_h or has_w), None),
-        ("家族氣喘病史", ["parent_asthma_any", "mother_asthma", "father_asthma"], data.family_asthma is not None, data.family_asthma),
-        ("家族嚴重過敏病史", ["parent_atopy_any", "parent_hayfever_any", "parent_eczema_any", "mother_hayfever", "mother_eczema", "father_hayfever", "father_eczema"], data.family_severe_allergy is not None, data.family_severe_allergy),
-        ("二手菸/三手菸暴露", [f"{p}any_parent_smoker", f"{p}smoke_same_room", f"{p}household_cigs_day"], data.smoke_exposure is not None, data.smoke_exposure),
-        ("寵物接觸", [f"{p}pet_any", f"{p}pet_furry_any", f"{p}pet_dog", f"{p}pet_cat", "s1_pet_furry_1styr"], data.pet_exposure is not None, data.pet_exposure),
-        ("居家潮濕/塵蟎暴露", [f"{p}any_damp", f"{p}damp_level"], data.dust_mite_exposure is not None, data.dust_mite_exposure),
-        ("近12個月呼吸喘鳴聲", [f"{p}wheeze_12m", "s3_wheeze_attacks_lvl"], data.wheezing is not None, data.wheezing),
-        ("過去曾有呼吸喘鳴聲", [f"{p}wheeze_ever"], (data.wheeze_ever is not None or data.wheezing is True), (True if data.wheezing is True else data.wheeze_ever)),
-        ("夜間喘鳴/咳嗽影響睡眠", [f"{p}wheeze_sleep_disturb"], data.night_disturb is not None, data.night_disturb),
-        ("喘鳴嚴重影響說話", [f"{p}wheeze_limits_speech"], data.limits_speech is not None, data.limits_speech),
-        ("早產病史", ["preterm"], data.preterm is not None, data.preterm),
-        ("出生體重", ["birth_weight_kg"], (data.birth_weight_kg is not None and data.birth_weight_kg > 0), (data.birth_weight_kg < 2.5 if (data.birth_weight_kg is not None and data.birth_weight_kg > 0) else None)),
+    factor_items = [
+        ("兒童年齡", sum_shap([f"{p}age_years"]), valid_age, None, None),
+        (f"生理性別 ({sex_label})" if sex_label != "未提供" else "生理性別", sum_shap(["sex_male"]), not np.isnan(sex_male), None, None),
+        (bmi_label, sum_shap([f"{p}height_cm", f"{p}weight_kg", f"{p}bmi"]), (has_h or has_w), None, None),
     ]
 
-    if p == "s3_":
-        concept_groups.append(("過敏性鼻炎", ["s3_hayfever", "s3_eczema_or_hayfever"], data.allergic_rhinitis is not None, data.allergic_rhinitis))
-        concept_groups.append(("異位性皮膚炎/濕疹", ["s3_eczema"], data.atopic_dermatitis is not None, data.atopic_dermatitis))
-    else:
-        has_allergy_info = (data.allergic_rhinitis is not None) or (data.atopic_dermatitis is not None)
-        any_allergy = (data.allergic_rhinitis is True) or (data.atopic_dermatitis is True)
-        concept_groups.append(("個人過敏史 (過敏性鼻炎/濕疹)", ["s2_eczema_or_hayfever"], has_allergy_info, any_allergy if has_allergy_info else None))
+    # 2. 醫院客觀檢查數值判讀與對數勝算校準
+    abnormal_labs = []
+    filled_lab_count = 0
+    for label, attr, is_abn_fn, abn_msg, norm_msg, abn_delta, norm_delta in CLINICAL_LAB_RULES:
+        val = getattr(data, attr)
+        if val is None:
+            factor_items.append((label, 0.0, False, None, None))
+            continue
+        filled_lab_count += 1
+        if is_abn_fn(float(val)):
+            logit += abn_delta
+            abnormal_labs.append(label)
+            factor_items.append((f"{label}: {val}", abn_delta, True, True, abn_msg))
+        else:
+            logit += norm_delta
+            factor_items.append((f"{label}: {val}", norm_delta, True, False, norm_msg))
 
-    computed = [(name, sum_shap(cols), provided, flag) for name, cols, provided, flag in concept_groups]
-    total_abs = sum(abs(c) for _, c, prov, _ in computed if prov) or 1.0
+    final_prob = logit_to_prob(logit)
+    risk_percent = round(final_prob * 100, 1)
+    baseline_pct = round(meta["test_prevalence"] * 100, 1)
+    risk_level = "高風險" if risk_percent >= 15.0 else ("中度風險" if risk_percent >= 7.0 else "正常")
 
+    total_abs = sum(abs(c) for _, c, prov, _, _ in factor_items if prov) or 1.0
     primary_risks, protective_list, factor_table = [], [], []
-    for name, contrib, provided, flag in computed:
+
+    for name, contrib, provided, is_abn, custom_msg in factor_items:
         if not provided:
             factor_table.append({
                 "factor": name,
-                "analysis_result": "未填寫（以模型缺失值處理）",
+                "analysis_result": "未填寫（空值略過）",
                 "impact_direction": "未提供",
                 "relative_impact_percent": 0.0
             })
             continue
 
         rel_pct = round(abs(contrib) / total_abs * 100, 1)
-        if contrib > 0.02 or (flag is True and contrib >= 0):
-            status = "有相關風險訊號"
-            direction = "風險因子"
-            primary_risks.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
-        elif contrib < -0.02:
-            status = "無相關風險訊號（保護傾向）"
-            direction = "保護因子"
-            protective_list.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+        if custom_msg is not None:
+            status = custom_msg
+            if is_abn:
+                direction = "風險因子"
+                primary_risks.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+            elif contrib < -0.02:
+                direction = "保護因子"
+                protective_list.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+            else:
+                direction = "中性因子"
         else:
-            status = "影響屬中性"
-            direction = "中性因子"
+            if contrib > 0.02:
+                status = "有相關風險訊號"
+                direction = "風險因子"
+                primary_risks.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+            elif contrib < -0.02:
+                status = "無相關風險訊號（保護傾向）"
+                direction = "保護因子"
+                protective_list.append({"factor": name, "status": status, "direction": direction, "shap_log_odds": round(contrib, 3), "relative_impact_percent": rel_pct})
+            else:
+                status = "影響屬中性"
+                direction = "中性因子"
 
         factor_table.append({
             "factor": name,
@@ -382,11 +362,11 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
 
     top_names = [x["factor"] for x in primary_risks[:4]]
     if top_names:
-        case_summary = f"本個案（年齡：{age_disp}，性別：{sex_label}）經 {model_label} 計算後，最顯著的風險貢獻來源為「{'、'.join(top_names)}」，建議醫師優先關注上述特徵與臨床症狀變化。"
+        case_summary = f"本個案（年齡：{age_disp}，性別：{sex_label}，已填檢查 {filled_lab_count} 項）最需留意之異常/風險訊號為「{'、'.join(top_names)}」，建議醫師結合臨床症狀綜合判讀。"
     else:
-        case_summary = f"本個案（年齡：{age_disp}，性別：{sex_label}）已填寫之項目未見明顯正向風險訊號，多項因子偏向保護或中性。"
+        case_summary = f"本個案（年齡：{age_disp}，性別：{sex_label}，已填檢查 {filled_lab_count} 項）目前填寫之數值皆屬正常或中性範圍，未見明顯風險訊號。"
 
-    clinical_ref = build_mcs_clinical_reference(data.age if valid_age else None, risk_level, data)
+    clinical_ref = build_mcs_clinical_reference(data.age if valid_age else None, risk_level, data, abnormal_labs)
 
     return {
         "risk_percent": risk_percent,
@@ -395,6 +375,7 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
         "bmi": bmi,
         "age_disp": age_disp,
         "sex_label": sex_label,
+        "filled_lab_count": filled_lab_count,
         "baseline_prevalence_percent": baseline_pct,
         "risk_factor_analysis": {
             "primary_risk_factors": primary_risks,
@@ -406,32 +387,32 @@ def predict_single_mcs_core(data: MCSPatientInput) -> dict:
     }
 
 def generate_mcs_ai_explanation(age_disp, sex_label, bmi, risk_percent, risk_level, model_label, baseline_pct, primary_risks, protective_list, clinical_ref):
-    risk_text = "、".join([f"{r['factor']}(影響{r['relative_impact_percent']}%)" for r in primary_risks]) or "無明顯陽性風險因子"
+    risk_text = "、".join([f"{r['factor']}(影響{r['relative_impact_percent']}%)" for r in primary_risks]) or "無明顯異常風險數值"
     prot_text = "、".join([p['factor'] for p in protective_list]) or "無顯著保護因子"
     bmi_disp = str(bmi) if bmi is not None else "未提供"
 
     prompt = f"""
-你是一位專業、溫和的台灣兒科氣喘衛教助理。請根據以下「未來 2 年新發氣喘追蹤模型 (MCS)」的評估與個別因子分析，用淺顯易懂的繁體中文撰寫家長衛教報告（約 280~350 字，務必嚴格按照以下五個標題分段輸出）：
+你是一位專業、溫和的台灣兒科氣喘衛教與臨床輔助助理。請根據以下模型與醫院客觀檢查數值分析，用淺顯易懂的繁體中文撰寫衛教說明（約 280~350 字，務必嚴格按照以下五個標題分段輸出）：
 
 【個案評估數據】
 - 年齡：{age_disp} / 性別：{sex_label} / BMI：{bmi_disp}
 - 採用模型：{model_label}
-- 未來 2 年新發氣喘真實風險：{risk_percent}%（風險等級：{risk_level}；同年齡一般基礎發生率：{baseline_pct}%）
-- 主要風險因子與相對影響：{risk_text}
-- 保護傾向因子：{prot_text}
+- 評估氣喘風險：{risk_percent}%（風險等級：{risk_level}；同年齡一般基礎值：{baseline_pct}%）
+- 主要異常或風險因子：{risk_text}
+- 正常或保護傾向指標：{prot_text}
 - 醫療評估建議：{clinical_ref['evaluation_urgency']}
 
 【請依序輸出以下 5 段】
-1. 【風險結果白話說明】：解釋 {risk_percent}% 與同年齡一般基礎值 {baseline_pct}% 相比的意義，不可更改數字。
-2. 【個案風險因子整理】：點出這位兒童值得家長與醫師留意的風險因子與保護因子（未填寫之選填項目勿自行臆測）。
-3. 【家長需要注意的症狀】：提醒家長觀察喘鳴、夜咳影響睡眠或說話受限等警訊。
-4. 【日常環境與暴露注意事項】：針對個案情況提供二手菸、寵物、潮濕/塵蟎等居家環境注意事項。
-5. 【後續就醫及追蹤提醒】：說明後續醫療專業評估與追蹤方向，並明確註明「本報告僅供健康篩檢與臨床參考，不應由 AI 直接取代醫師診斷或決定治療」。
+1. 【風險結果白話說明】：解釋 {risk_percent}% 與基礎值 {baseline_pct}% 相比的意義，不可更改數字。
+2. 【個案檢查與風險因子整理】：點出本次數值中異常或需留意的肺功能/免疫指標及正常指標（未填寫的空值項目勿自行臆測）。
+3. 【家長與醫師需注意的症狀】：提醒日常觀察喘鳴、夜咳、運動不適等警訊。
+4. 【日常環境與照護注意事項】：提供合適的居家過敏原與呼吸道照護提醒。
+5. 【後續就醫及追蹤提醒】：說明後續檢查與門診追蹤方向，並明確註明「本報告僅供健康篩檢與臨床參考，不應由 AI 直接取代醫師診斷或決定治療」。
 """
     text, err = call_gemini_safely(prompt)
     if text:
         return text
-    return f"目前評估為「{risk_level}」（未來 2 年新發氣喘風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:240]}）"
+    return f"目前評估為「{risk_level}」（風險 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，{err[:240]}）"
 
 @app.post("/predict")
 def predict_mcs_risk(data: MCSPatientInput):
@@ -448,6 +429,7 @@ def predict_mcs_risk(data: MCSPatientInput):
         "risk_level": core["risk_level"],
         "model_used": core["model_used"],
         "bmi": core["bmi"],
+        "filled_lab_count": core["filled_lab_count"],
         "baseline_prevalence_percent": core["baseline_prevalence_percent"],
         "risk_factor_analysis": core["risk_factor_analysis"],
         "clinical_reference": core["clinical_reference"],
@@ -455,7 +437,7 @@ def predict_mcs_risk(data: MCSPatientInput):
     }
 
 # ==============================================================================
-# 醫生端 Excel 批次處理區 (全欄位皆允許留空！)
+# 醫生端 Excel 批次處理區 (直接相容醫院 Excel 表頭，全部允許空值)
 # ==============================================================================
 COLUMN_ALIASES = {
     "patient_id": ["chart number", "chart_number", "病歷號", "id", "patient_id", "編號"],
@@ -464,19 +446,20 @@ COLUMN_ALIASES = {
     "sex": ["gender", "sex", "性別"],
     "height_cm": ["height", "height_cm", "身高", "身高(cm)"],
     "weight_kg": ["weight", "weight_kg", "體重", "體重(kg)"],
-    "smoke_exposure": ["smoking exposure", "smoke_exposure", "二手菸", "二手菸/三手菸暴露", "菸害暴露"],
-    "allergic_rhinitis": ["allergic_rhinitis", "過敏性鼻炎"],
-    "atopic_dermatitis": ["atopic_dermatitis", "異位性皮膚炎", "濕疹", "異位性皮膚炎/濕疹"],
-    "family_asthma": ["family_asthma", "直系親屬有氣喘", "家族氣喘", "家族氣喘病史"],
-    "family_severe_allergy": ["family_severe_allergy", "直系親屬有嚴重過敏病史", "家族過敏"],
-    "pet_exposure": ["pet_exposure", "寵物接觸", "寵物"],
-    "dust_mite_exposure": ["dust_mite_exposure", "塵蟎暴露", "潮濕/塵蟎暴露", "潮濕"],
-    "wheezing": ["wheezing", "呼吸喘鳴聲", "近12個月喘鳴"],
-    "wheeze_ever": ["wheeze_ever", "曾經有呼吸喘鳴聲", "喘鳴病史"],
-    "night_disturb": ["night_disturb", "夜間咳嗽", "夜間喘鳴", "夜間喘鳴/咳嗽影響睡眠"],
-    "limits_speech": ["limits_speech", "喘鳴影響說話"],
-    "birth_weight_kg": ["birth_weight_kg", "出生體重", "出生體重(kg)"],
-    "preterm": ["preterm", "早產", "是否早產"],
+    "fev1_pct": ["fev1(%)", "fev1", "fev1_pct"],
+    "fvc_pct": ["fvc(%)", "fvc", "fvc_pct"],
+    "fev_fvc_pct": ["fev/fvc(%)", "fev1/fvc(%)", "fev_fvc_pct", "fev/fvc"],
+    "mmef_pct": ["mmef(%)", "mmef", "mmef_pct"],
+    "r5_pct": ["r5(%)", "r5", "r5_pct"],
+    "r20_pct": ["r20(%)", "r20", "r20_pct"],
+    "r5_r20": ["r5-r20", "r5_r20"],
+    "x5": ["x5"],
+    "frequency": ["frequency", "fres"],
+    "ax5": ["ax5"],
+    "ige": ["ige"],
+    "ecp": ["ecp"],
+    "eosinophil": ["eosinophil", "eos"],
+    "an_ratio": ["a/n ratio", "an_ratio", "a/n"],
 }
 
 def _find_col(df_cols, aliases):
@@ -494,16 +477,6 @@ def _parse_float(val):
     except Exception:
         return None
 
-def _parse_bool(val):
-    if pd.isna(val) or str(val).strip() == "":
-        return None
-    s = str(val).strip().lower()
-    if s in ["1", "1.0", "true", "yes", "y", "是", "有", "✓", "v"]:
-        return True
-    if s in ["0", "0.0", "false", "no", "n", "否", "無", "x"]:
-        return False
-    return None
-
 def _read_uploaded_table(file: UploadFile) -> pd.DataFrame:
     filename = (file.filename or "").lower()
     raw_bytes = file.file.read()
@@ -519,7 +492,7 @@ def _read_uploaded_table(file: UploadFile) -> pd.DataFrame:
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"讀取檔案失敗，請確認檔案格式正確：{str(e)}")
+        raise HTTPException(status_code=400, detail=f"讀取檔案失敗：{str(e)}")
 
     df = df.dropna(how="all").reset_index(drop=True)
     if len(df) == 0:
@@ -548,19 +521,20 @@ def _run_batch_dataframe(df: pd.DataFrame):
             sex=sex_str,
             height_cm=_parse_float(row_data[col_map["height_cm"]]) if col_map["height_cm"] else None,
             weight_kg=_parse_float(row_data[col_map["weight_kg"]]) if col_map["weight_kg"] else None,
-            smoke_exposure=_parse_bool(row_data[col_map["smoke_exposure"]]) if col_map["smoke_exposure"] else None,
-            allergic_rhinitis=_parse_bool(row_data[col_map["allergic_rhinitis"]]) if col_map["allergic_rhinitis"] else None,
-            atopic_dermatitis=_parse_bool(row_data[col_map["atopic_dermatitis"]]) if col_map["atopic_dermatitis"] else None,
-            family_asthma=_parse_bool(row_data[col_map["family_asthma"]]) if col_map["family_asthma"] else None,
-            family_severe_allergy=_parse_bool(row_data[col_map["family_severe_allergy"]]) if col_map["family_severe_allergy"] else None,
-            pet_exposure=_parse_bool(row_data[col_map["pet_exposure"]]) if col_map["pet_exposure"] else None,
-            dust_mite_exposure=_parse_bool(row_data[col_map["dust_mite_exposure"]]) if col_map["dust_mite_exposure"] else None,
-            wheezing=_parse_bool(row_data[col_map["wheezing"]]) if col_map["wheezing"] else None,
-            wheeze_ever=_parse_bool(row_data[col_map["wheeze_ever"]]) if col_map["wheeze_ever"] else None,
-            night_disturb=_parse_bool(row_data[col_map["night_disturb"]]) if col_map["night_disturb"] else None,
-            limits_speech=_parse_bool(row_data[col_map["limits_speech"]]) if col_map["limits_speech"] else None,
-            birth_weight_kg=_parse_float(row_data[col_map["birth_weight_kg"]]) if col_map["birth_weight_kg"] else None,
-            preterm=_parse_bool(row_data[col_map["preterm"]]) if col_map["preterm"] else None,
+            fev1_pct=_parse_float(row_data[col_map["fev1_pct"]]) if col_map["fev1_pct"] else None,
+            fvc_pct=_parse_float(row_data[col_map["fvc_pct"]]) if col_map["fvc_pct"] else None,
+            fev_fvc_pct=_parse_float(row_data[col_map["fev_fvc_pct"]]) if col_map["fev_fvc_pct"] else None,
+            mmef_pct=_parse_float(row_data[col_map["mmef_pct"]]) if col_map["mmef_pct"] else None,
+            r5_pct=_parse_float(row_data[col_map["r5_pct"]]) if col_map["r5_pct"] else None,
+            r20_pct=_parse_float(row_data[col_map["r20_pct"]]) if col_map["r20_pct"] else None,
+            r5_r20=_parse_float(row_data[col_map["r5_r20"]]) if col_map["r5_r20"] else None,
+            x5=_parse_float(row_data[col_map["x5"]]) if col_map["x5"] else None,
+            frequency=_parse_float(row_data[col_map["frequency"]]) if col_map["frequency"] else None,
+            ax5=_parse_float(row_data[col_map["ax5"]]) if col_map["ax5"] else None,
+            ige=_parse_float(row_data[col_map["ige"]]) if col_map["ige"] else None,
+            ecp=_parse_float(row_data[col_map["ecp"]]) if col_map["ecp"] else None,
+            eosinophil=_parse_float(row_data[col_map["eosinophil"]]) if col_map["eosinophil"] else None,
+            an_ratio=_parse_float(row_data[col_map["an_ratio"]]) if col_map["an_ratio"] else None,
         )
 
         core = predict_single_mcs_core(patient_obj)
@@ -577,11 +551,11 @@ def _run_batch_dataframe(df: pd.DataFrame):
             "patient_id": pid_str,
             "patient_name": pname_str,
             "status": "成功",
-            "error": "",
             "risk_percent": core["risk_percent"],
             "risk_level": core["risk_level"],
             "model_used": core["model_used"],
             "bmi": core["bmi"],
+            "filled_lab_count": core["filled_lab_count"],
             "baseline_prevalence_percent": core["baseline_prevalence_percent"],
             "primary_risk_factors": top_factors,
             "case_summary": core["risk_factor_analysis"]["case_summary"],
@@ -600,21 +574,19 @@ def _run_batch_dataframe(df: pd.DataFrame):
 
 @app.get("/batch_template")
 def download_batch_template():
-    """提供醫生下載標準 Excel 批次範本檔 (全欄位皆可留空)"""
+    """提供醫生下載純數據 Excel 範本檔 (對齊醫院 Excel 表頭，全部可留空)"""
     template_df = pd.DataFrame([
         {
-            "病歷號": "A001", "姓名": "王小明", "年齡": 5, "性別": "男", "身高(cm)": 110, "體重(kg)": 19,
-            "二手菸": "", "過敏性鼻炎": "是", "異位性皮膚炎": "否", "直系親屬有氣喘": "是",
-            "直系親屬有嚴重過敏病史": "否", "寵物接觸": "否", "塵蟎暴露": "是",
-            "呼吸喘鳴聲": "是", "曾經有呼吸喘鳴聲": "是", "夜間咳嗽": "是", "喘鳴影響說話": "否",
-            "出生體重(kg)": 3.1, "是否早產": "否"
+            "Chart Number": "397607", "Name": "範例一", "Age": 8, "Gender": "男", "Height": 130, "Weight": 25,
+            "A/N ratio": 0.42, "R5(%)": 89, "R20(%)": 89, "R5-R20": 0.15, "X5": -0.26, "Frequency": 16.34, "AX5": 1.36,
+            "FEV1(%)": 108, "FVC(%)": 99, "FEV/FVC(%)": 94.3, "MMEF(%)": 117,
+            "IgE": 104.31, "ECP": 12.8, "Eosinophil": 109.5
         },
         {
-            "病歷號": "A002", "姓名": "陳小美", "年齡": "", "性別": "", "身高(cm)": "", "體重(kg)": "",
-            "二手菸": "", "過敏性鼻炎": "否", "異位性皮膚炎": "", "直系親屬有氣喘": "",
-            "直系親屬有嚴重過敏病史": "", "寵物接觸": "", "塵蟎暴露": "",
-            "呼吸喘鳴聲": "是", "曾經有呼吸喘鳴聲": "", "夜間咳嗽": "", "喘鳴影響說話": "",
-            "出生體重(kg)": "", "是否早產": ""
+            "Chart Number": "382330", "Name": "範例二(缺漏測試)", "Age": 4, "Gender": "女", "Height": 109, "Weight": 17.5,
+            "A/N ratio": "", "R5(%)": 130, "R20(%)": 91, "R5-R20": 0.52, "X5": -0.37, "Frequency": 23.69, "AX5": 4.45,
+            "FEV1(%)": "", "FVC(%)": "", "FEV/FVC(%)": "", "MMEF(%)": "",
+            "IgE": 104, "ECP": "", "Eosinophil": 572
         }
     ])
     buf = io.BytesIO()
@@ -635,15 +607,16 @@ def predict_batch_json(file: UploadFile = File(...)):
     for r in results:
         if r["risk_level"] in ["高風險", "中度風險"]:
             for fac in r["primary_risk_factors"]:
-                factor_freq[fac] = factor_freq.get(fac, 0) + 1
+                key = fac.split(":")[0].strip()
+                factor_freq[key] = factor_freq.get(key, 0) + 1
     top_batch_factors = sorted(factor_freq.items(), key=lambda x: x[1], reverse=True)[:4]
-    top_fac_text = "、".join([f"{k}({v}人)" for k, v in top_batch_factors]) or "無集中特定風險因子"
+    top_fac_text = "、".join([f"{k}({v}人)" for k, v in top_batch_factors]) or "無集中特定異常指標"
 
     batch_prompt = f"""
-你是一位專業的台灣小兒氣喘臨床研究與衛教助理。醫師剛完成一批兒童 MCS 氣喘風險篩檢（無任何個資），請用 120~180 字提供簡明專業的批次篩檢摘要給醫師參考：
+你是一位專業的台灣小兒氣喘臨床研究與衛教助理。醫師剛完成一批兒童純數據氣喘篩檢（無任何個資），請用 120~180 字提供簡明專業的批次篩檢摘要給醫師參考：
 - 有效評估人數：{summary['success_count']} 人
 - 高風險：{summary['high_risk_count']} 人 / 中度風險：{summary['medium_risk_count']} 人 / 正常：{summary['normal_count']} 人
-- 中高風險族群最常見之主要風險因子：{top_fac_text}
+- 中高風險族群最常見之異常指標：{top_fac_text}
 請簡述這批篩檢的分層追蹤建議，並提醒本系統結果僅供臨床參考。
 """
     ai_batch_summary, _ = call_gemini_safely(batch_prompt)
@@ -651,14 +624,14 @@ def predict_batch_json(file: UploadFile = File(...)):
         ai_batch_summary = (
             f"本次共評估 {summary['success_count']} 位兒童：高風險 {summary['high_risk_count']} 位、"
             f"中度風險 {summary['medium_risk_count']} 位、正常 {summary['normal_count']} 位。"
-            f"中高風險兒童主要風險因子集中於「{top_fac_text}」，建議優先安排高風險個案回診追蹤。"
+            f"中高風險兒童主要異常指標集中於「{top_fac_text}」，建議優先安排高風險個案回診追蹤。"
         )
 
     return {
         "summary": summary,
         "batch_ai_summary": ai_batch_summary,
         "results": results,
-        "disclaimer": "以上批次預測與因子分析僅供臨床篩檢輔助參考，不應由 AI 直接取代醫師診斷或決定治療。"
+        "disclaimer": "以上批次預測與數值分析僅供臨床篩檢輔助參考，不應由 AI 直接取代醫師診斷或決定治療。"
     }
 
 @app.post("/predict_batch_excel")
@@ -671,7 +644,7 @@ def predict_batch_excel(file: UploadFile = File(...)):
     out_df["風險等級"] = [r["risk_level"] for r in results]
     out_df["使用模型"] = [r["model_used"] for r in results]
     out_df["BMI"] = [r["bmi"] for r in results]
-    out_df["主要風險因子(Top3)"] = ["、".join(r["primary_risk_factors"]) for r in results]
+    out_df["主要異常/風險指標(Top3)"] = ["、".join(r["primary_risk_factors"]) for r in results]
     out_df["醫療評估建議"] = [r["evaluation_urgency"] for r in results]
 
     buf = io.BytesIO()
